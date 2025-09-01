@@ -1,0 +1,57 @@
+# Managed by Ansible
+ext_if="{{ wan_if }}"
+int_if="{{ lan_if }}"
+
+icmp_types = "{ echoreq, unreach }"
+services = "{ ssh, domain, http, ntp, https }"
+server1 = "{{ server1_ip }}"
+server2 = "{{ server2_ip }}"
+ssh_rdr = "{{ ssh_rdr_port }}"
+
+table <rfc6890> { \
+  0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 \
+  172.16.0.0/12 192.0.0.0/24 192.0.0.0/29 192.0.2.0/24 192.88.99.0/24 \
+  192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 \
+  240.0.0.0/4 255.255.255.255/32 }
+
+table <bruteforce> persist
+
+# options
+set skip on lo0
+
+# normalization
+scrub in all fragments reassemble max-mss 1440
+
+# NAT rules
+nat on $ext_if from $int_if:network to any -> ($ext_if)
+# SSH redirect on WAN to internal server
+rdr pass log on $ext_if inet proto tcp from any to port 2222 -> $server1 port 22
+rdr pass log on $ext_if inet proto tcp from any to port 2223 -> $server2 port 22
+#--Wireguard(UDP/51820) to ubuntu1 ---
+rdr pass log on $ext_if inet proto udp from any to port 51820 -> $server1 port 51820
+
+# blocking rules
+antispoof quick for $ext_if
+block in quick log on egress from <rfc6890>
+block return out quick log on egress to <rfc6890>
+block log all
+
+# pass rules
+pass in quick on $int_if inet proto udp from any port = bootpc to 255.255.255.255 port = bootps keep state label "allow access to DHCP server"
+pass in quick on $int_if inet proto udp from any port = bootpc to $int_if:network port = bootps keep state label "allow access to DHCP server"
+pass out quick on $int_if inet proto udp from $int_if:0 port = bootps to any port = bootpc keep state label "allow access to DHCP server"
+
+pass in quick on $ext_if inet proto udp from any port = bootps to $ext_if:0 port = bootpc keep state label "allow access to DHCP client"
+pass out quick on $ext_if inet proto udp from $ext_if:0 port = bootps to any port = bootps keep state label "allow access to DHCP client"
+
+pass in on $ext_if proto tcp to port { ssh, {{ ssh_rdr_port }} } keep state (max-src-conn 15, max-src-conn-rate 3/1, overload <bruteforce> flush global)
+pass out on $ext_if proto { tcp, udp } to port $services
+pass out on $ext_if inet proto icmp icmp-type $icmp_types
+pass in on $int_if from $int_if:network to any
+pass out on $int_if from $int_if:network to any
+
+# logging of outbound ssh to internal server
+pass out log on $int_if proto tcp from any to { $server1, $server2 } port { ssh }
+
+#--Wireguard(UDP/51820) to ubuntu1 ---
+pass in on $ext_if proto udp to port 51820 keep state

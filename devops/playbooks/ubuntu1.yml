@@ -1,0 +1,618 @@
+#This ubuntu machine has wireguard in it
+- name: ubuntu1 configuration
+  hosts: ubuntu1
+  become: true
+  vars:
+    target_user: student
+    target_home: "/home/{{ target_user }}"
+    pyenv_root: "{{ target_home }}/.pyenv"
+    pip_exec: "{{ pyenv_root }}/versions/3.12.6/bin/pip"
+    zsh_path: "/usr/bin/zsh"
+    static_ip: "192.168.33.10"
+    prefix: 24
+    gateway: "192.168.33.1"
+    dns: ["192.168.33.1", "1.1.1.1"]
+    git_user_name: "Marcos Chavez"
+    git_user_email: "mchav2@pdx.edu"
+    wg_public_endpoint: "192.168.33.1"
+    wg_listen_port: 51820
+    wg_peers: ["laptop"]          # add more if you want multiple peers
+    wg_peerdns: "1.1.1.1"
+    wg_subnet: "10.6.0.0/24"
+    timezone: "America/Los_Angeles"
+
+  tasks:
+    - name: apt update
+      apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: apt full-upgrade -y
+      apt:
+        upgrade: dist
+
+    - name: Install packages from script
+      apt:
+        name:
+          - autojump
+          - curl
+          - git
+          - build-essential
+          - libssl-dev
+          - zlib1g-dev
+          - libbz2-dev
+          - libreadline-dev
+          - libsqlite3-dev
+          - libncursesw5-dev
+          - xz-utils
+          - tk-dev
+          - libxml2-dev
+          - libxmlsec1-dev
+          - libffi-dev
+          - liblzma-dev
+          - bat
+          - zsh
+          - tmux
+          - emacs
+          - gdb
+          - xrdp
+          - eza
+          - groff
+          - bc
+          - dc
+          - lshw
+          - shfmt
+          - xml-twig-tools
+          - cmake
+          - lolcat
+          - cowsay
+          - figlet
+          - filters
+          - fortunes
+          - bsdgames
+          - dos2unix
+          - asciinema
+          - avahi-daemon
+          - snapd
+          - keychain
+          - multitail
+          - squashfs-tools
+          - squashfs-tools-ng
+          - zlib1g-dev   # (listed in script)
+          - liblzma-dev  # (listed in script)
+          - liblzo2-dev
+          - docker.io
+          - docker-compose-plugin
+          - xfsprogs
+          - libboost-all-dev
+          - fontforge
+          - doxygen
+          - graphviz
+          - ruby-dev
+          - autojump     # (listed twice in script; harmless)
+          - gdb-multiarch
+          - gdbserver
+          - gawk
+          - lldb
+          - hexyl
+          - sipcalc
+          - direnv
+          - tmuxinator
+          - wireshark
+          - voltron
+          - chafa
+        state: present
+
+    - name: Ensure snapd service is enabled/started (pre-req for snap install)
+      systemd:
+        name: snapd
+        state: started
+        enabled: true
+
+    - name: Install atuin via snap
+      community.general.snap:
+        name: atuin
+        state: present
+
+    - name: Check if atuin config exists
+      become: false
+      become_user: "{{ target_user }}"
+      stat:
+        path: "{{ target_home }}/snap/atuin/current/.config/atuin/config.toml"
+      register: atuin_cfg
+
+    - name: Set enter_accept = true in atuin config.toml
+      become: false
+      become_user: "{{ target_user }}"
+      ansible.builtin.replace:
+        path: "{{ target_home }}/snap/atuin/current/.config/atuin/config.toml"
+        regexp: '^enter_accept\s*=\s*false'
+        replace: 'enter_accept = true'
+      when: atuin_cfg.stat.exists
+
+    - name: Install Ruby gems colorls and mdless
+      community.general.gem:
+        name: "{{ item }}"
+        state: present
+        user_install: false
+      loop:
+        - colorls
+        - mdless
+
+    - name: Create ~/bin and ~/clones
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: '0755'
+      loop:
+        - "{{ target_home }}/bin"
+        - "{{ target_home }}/clones"
+      become: false
+      become_user: "{{ target_user }}"
+
+    #pyenv install block (only if pyenv missing)
+    - name: Check if pyenv exists
+      stat:
+        path: "{{ pyenv_root }}/bin/pyenv"
+      register: pyenv_stat
+      become: false
+      become_user: "{{ target_user }}"
+
+    - name: Install pyenv via curl | bash
+      become: false
+      become_user: "{{ target_user }}"
+      shell: curl https://pyenv.run | bash
+      args:
+        executable: /bin/bash
+      when: not pyenv_stat.stat.exists
+
+    - name: Ensure pyenv 3.12.6 installed and set global
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        export PYENV_ROOT="{{ pyenv_root }}"
+        export PATH="$PYENV_ROOT/bin:$PATH"
+        eval "$(pyenv init -)"
+        eval "$(pyenv virtualenv-init -)"
+        if ! pyenv versions --bare | grep -qx "3.12.6"; then
+          pyenv install 3.12.6
+        fi
+        pyenv global 3.12.6
+      args:
+        executable: /bin/bash
+
+    - name: pip install --upgrade pip requests python-dateutil scapy (via pyenv)
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        export PYENV_ROOT="{{ pyenv_root }}"
+        export PATH="$PYENV_ROOT/bin:$PATH"
+        eval "$(pyenv init -)"
+        eval "$(pyenv virtualenv-init -)"
+        pip install --upgrade pip requests python-dateutil scapy
+      args:
+        executable: /bin/bash
+
+      # fastfetch build/install if not present
+    - name: Clone fastfetch if missing
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/fastfetch-cli/fastfetch.git
+        dest: "{{ target_home }}/clones/fastfetch"
+        version: master
+        update: no
+
+    - name: Build and install fastfetch
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        set -e
+        cd "{{ target_home }}/clones/fastfetch"
+        mkdir -p build
+        cd build
+        cmake ..
+        cmake --build . --target fastfetch --target flashfetch
+        sudo make install
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    #antigen
+    - name: Download antigen if missing
+      become: false
+      become_user: "{{ target_user }}"
+      get_url:
+        url: https://git.io/antigen
+        dest: "{{ target_home }}/antigen.zsh"
+        mode: '0644'
+
+    #sunwait
+    - name: Clone sunwait if missing
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/risacher/sunwait.git
+        dest: "{{ target_home }}/clones/sunwait"
+        version: master
+        update: no
+
+    - name: Build sunwait and symlink to ~/bin
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        set -e
+        make -C "{{ target_home }}/clones/sunwait"
+        ln -sf "{{ target_home }}/clones/sunwait/sunwait" "{{ target_home }}/bin/sunwait"
+      args:
+        executable: /bin/bash
+   
+    #Ensure dependecies are present
+    - name: Install dependencies for bat-extras
+      become: true
+      apt:
+        name:
+          - git
+          - bash
+          - ripgrep
+          - gzip
+          - sed
+          - gawk
+          - less
+          - man-db
+          - ncurses-bin
+          - bat   #binary is /usr/bin/batcat on Ubuntu
+        state: present
+        update_cache: yes
+    
+    #Make sure the clones directory exists and is owned by the target user
+    - name: Ensure clones dir exists
+      become: true
+      file:
+        path: "{{ target_home }}/clones"
+        state: directory
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: "0755"
+
+    #bat-extras
+    - name: Clone bat-extras if missing
+      become: true
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/eth-p/bat-extras.git
+        dest: "{{ target_home }}/clones/bat-extras"
+        version: master
+        update: yes
+
+    #Provide /usr/local/bin/bat if only batcat exists
+    - name: Symlink bat -> batcat if needed
+      become: true
+      file:
+        src: /usr/bin/batcat
+        dest: /usr/local/bin/bat
+        state: link
+        force: yes
+
+    - name: Check if batgrep installed system-wide
+      become: true
+      stat:
+        path: /usr/local/bin/batgrep
+      register: batgrep_sys
+
+    # Build as the target user (skip tests; set TTY-ish env)
+    - name: Build bat-extras (as {{ target_user }})
+      become: true
+      become_user: "{{ target_user }}"
+      shell: ./build.sh --prefix /usr/local
+      args:
+        chdir: "{{ target_home }}/clones/bat-extras"
+      environment:
+        RUN_TESTS: "0"
+        SKIP_TESTS: "1"
+        TERM: xterm-256color
+        COLUMNS: "120"
+      when: not batgrep_sys.stat.exists
+
+    - name: Install bat-extras (system-wide)
+      become: true
+      shell: ./build.sh --install
+      args:
+        chdir: "{{ target_home }}/clones/bat-extras"
+        creates: /usr/local/bin/batgrep
+      environment:
+        RUN_TESTS: "0"
+        SKIP_TESTS: "1"
+      when: not batgrep_sys.stat.exists
+
+    # fzf
+    - name: Clone fzf if missing
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/junegunn/fzf.git
+        dest: "{{ target_home }}/.fzf"
+        depth: 1
+        update: no
+
+    - name: Run fzf installer with options
+      become: false
+      become_user: "{{ target_user }}"
+      shell: "{{ target_home }}/.fzf/install --key-bindings --no-bash --completion --no-update-rc"
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    #diff-so-fancy clone + symlink
+    - name: Clone diff-so-fancy if missing
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/so-fancy/diff-so-fancy.git
+        dest: "{{ target_home }}/clones/diff-so-fancy"
+        version: master
+        update: no
+
+    - name: Symlink diff-so-fancy to ~/bin
+      become: false
+      become_user: "{{ target_user }}"
+      file:
+        src: "{{ target_home }}/clones/diff-so-fancy/diff-so-fancy"
+        dest: "{{ target_home }}/bin/diff-so-fancy"
+        state: link
+
+    #TPM (tmux plugin manager)
+    - name: Install tmux plugin manager
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/tmux-plugins/tpm
+        dest: "{{ target_home }}/.tmux/plugins/tpm"
+        version: master
+        update: no
+
+    # oh-my-zsh
+    - name: Install oh-my-zsh
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/ohmyzsh/ohmyzsh.git
+        dest: "{{ target_home }}/.oh-my-zsh"
+        version: master
+        update: no
+
+    # nerd-fonts (sparse checkout Hack)
+    - name: Clone nerd-fonts sparse (Hack only)
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        set -e
+        if [ ! -d "{{ target_home }}/clones/nerd-fonts/.git" ]; then
+          git clone --filter=blob:none --sparse https://github.com/ryanoasis/nerd-fonts.git "{{ target_home }}/clones/nerd-fonts"
+          cd "{{ target_home }}/clones/nerd-fonts"
+          git sparse-checkout add patched-fonts/Hack
+           ./install.sh
+        fi
+      args:
+        executable: /bin/bash
+
+    # astral
+    - name: Clone astral if missing
+      become: false
+      become_user: "{{ target_user }}"
+      git:
+        repo: https://github.com/sffjunkie/astral.git
+        dest: "{{ target_home }}/clones/astral"
+        version: master
+        update: no
+
+    # set default shell to zsh
+    - name: Set default shell to zsh for the current user
+      user:
+        name: "{{ target_user }}"
+        shell: "{{ zsh_path }}"
+
+    # add user to docker, wireshark groups
+    - name: Add user to docker group
+      user:
+        name: "{{ target_user }}"
+        groups: docker
+        append: true
+
+    # fetch and unpack setup.tar.bz2 into ~/
+    - name: Download and extract setup.tar.bz2 into home if ~/.zshrc.local missing
+      become: false
+      become_user: "{{ target_user }}"
+      shell: |
+        set -e
+        if [ ! -e "{{ target_home }}/.zshrc.local" ]; then
+          curl http://web.cecs.pdx.edu/~dmcgrath/setup.tar.bz2 | tar xjvf - -C "{{ target_home }}/"
+        fi
+      args:
+        executable: /bin/bash
+
+    # enable services
+    - name: Enable and start services from script
+      systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - avahi-daemon
+        - snapd
+        - snapd.apparmor
+        - docker
+        - xrdp
+        - ssh
+
+    # git config unset --global user.name (ignore errors if not set)
+    - name: Unset global git user.name (matches script behavior)
+      become: false
+      become_user: "{{ target_user }}"
+      community.general.git_config:
+        scope: global
+        name: user.name
+        state: absent
+
+    # git configs (the script leaves name/email commented; we do not set them)
+    - name: Configure git settings from script
+      become: false
+      become_user: "{{ target_user }}"
+      community.general.git_config:
+        scope: global
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+      loop:
+        - { name: user.name, value: "{{ git_user_name }}"}
+        - { name: user.email, value: "{{ git_user_email }}" }
+        - { name: core.pager, value: 'diff-so-fancy | less --tabs=4 -RFX' }
+        - { name: interactive.diffFilter, value: 'diff-so-fancy --patch' }
+        - { name: color.ui, value: 'true' }
+        - { name: color.diff-highlight.oldNormal, value: 'red bold' }
+        - { name: color.diff-highlight.oldHighlight, value: 'red bold 52' }
+        - { name: color.diff-highlight.newNormal, value: 'green bold' }
+        - { name: color.diff-highlight.newHighlight, value: 'green bold 22' }
+        - { name: color.diff.meta, value: '11' }
+        - { name: color.diff.frag, value: 'magenta bold' }
+        - { name: color.diff.func, value: '146 bold' }
+        - { name: color.diff.commit, value: 'yellow bold' }
+        - { name: color.diff.old, value: 'red bold' }
+        - { name: color.diff.new, value: 'green bold' }
+        - { name: color.diff.whitespace, value: 'red reverse' }
+
+    #wireguard installation   ###################################
+    - name: Ensure directories for WireGuard exist
+      file:
+        path: /srv/wireguard/config
+        state: directory
+        mode: '0755'
+
+    - name: Drop docker-compose.yml for WireGuard
+      copy:
+        dest: /srv/wireguard/docker-compose.yml
+        mode: '0644'
+        content: |
+          services:
+            wireguard:
+              image: lscr.io/linuxserver/wireguard:latest
+              container_name: wireguard
+              cap_add:
+                - NET_ADMIN
+                - SYS_MODULE
+              sysctls:
+                - net.ipv4.conf.all.src_valid_mark=1
+              ports:
+                - "{{ wg_listen_port | default(51820) }}:51820/udp"
+              volumes:
+                - /srv/wireguard/config:/config
+                - /lib/modules:/lib/modules:ro
+              environment:
+                - PUID=1000
+                - PGID=1000
+                - TZ={{ timezone | default('UTC') }}
+                - SERVERURL={{ wg_public_endpoint }}
+                - SERVERPORT={{ wg_listen_port | default(51820) }}
+                - PEERS={{ (wg_peers | default(['laptop'])) | join(' ') }}
+                - PEERDNS={{ wg_peerdns | default('1.1.1.1') }}
+                - INTERNAL_SUBNET={{ wg_subnet | default('10.6.0.0/24') }}
+              restart: unless-stopped
+
+    - name: Bring up WireGuard stack (Compose v2)
+      community.docker.docker_compose_v2:
+        project_src: /srv/wireguard
+        state: present
+
+######################################################################
+    #####Below here is the network static configuration
+    - name: Gather interface info
+      setup:
+        gather_subset:
+          - network
+
+    - name: Pick default interface
+      set_fact:
+        net_if: "{{ ansible_facts.default_ipv4.interface }}"
+
+    - name: Backup existing netplan
+      shell: |
+        set -e
+        mkdir -p /root/netplan-backup
+        cp -a /etc/netplan/* /root/netplan-backup/ 2>/dev/null
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    # Disable cloud-init’s DHCP netplan so it can’t re-add a dynamic address
+    - name: Remove cloud-init netplan (stops DHCP on {{ net_if }})
+      file:
+        path: /etc/netplan/50-cloud-init.yaml
+        state: absent
+
+    - name: Write netplan config for static IP
+      copy:
+        dest: /etc/netplan/01-ansible-static.yaml
+        mode: '0600'
+        content: |
+          network:
+            version: 2
+            renderer: networkd
+            ethernets:
+              {{ net_if }}:
+                dhcp4: false
+                addresses:
+                  - {{ static_ip }}/{{ prefix }}
+                routes:
+                  - to: 0.0.0.0/0
+                    via: {{ gateway }}
+                nameservers:
+                  addresses: [{{ dns | join(', ') }}]
+    #Get the current IP so we can decide if we need to switch
+    - name: Gather interface info again (to compare current IP)
+      setup:
+        gather_subset:
+          - network
+
+    - name: Decide if we need to switch IPs
+      set_fact:
+        need_ip_switch: "{{ ansible_facts.default_ipv4.address != static_ip }}"
+
+    #Validate the YAML (does not apply changes)
+    - name: Validate netplan config (no apply)
+      command: netplan generate
+      changed_when: false
+      when: need_ip_switch
+
+    #Apply in background so the SSH channel doesn't hang when the IP flips
+    - name: Apply netplan asynchronously
+      command: netplan apply
+      async: 1
+      poll: 0
+      ignore_errors: true
+      when: need_ip_switch
+
+    #Tell Ansible to talk to this host at the new IP now (in-memory only)
+    - name: Switch connection to new IP for this host (in-memory)
+      set_fact:
+        ansible_host: "{{ static_ip }}"
+      when: need_ip_switch
+
+    #Reset the SSH connection so Ansible reconnects to the new address
+    - name: Reset SSH connection to pick up new IP
+      meta: reset_connection
+      when: need_ip_switch
+
+    #Wait until SSH on the new IP is ready
+    - name: Wait for SSH on new IP
+      wait_for_connection:
+        delay: 2
+        timeout: 120
+      when: need_ip_switch
+
+    #Optional: clean up the old dynamic address if it’s still present
+    - name: Remove any stray old address from {{ net_if }}
+      command: ip addr del 192.168.33.95/{{ prefix }} dev {{ net_if }}
+      ignore_errors: true
+      when: need_ip_switch

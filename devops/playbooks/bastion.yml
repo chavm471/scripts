@@ -1,0 +1,405 @@
+#Note with ansible it follows idempotence which means you can run the play
+#again and again and it wont redo work or break things. It will only change
+#whats actually different
+
+- name: Configure FreeBSD bastion
+  hosts: bastion
+  become: true
+  vars:
+    wan_if: "em0"
+    lan_if: "em1"
+    lan_ip: "192.168.33.1"
+    lan_netmask: "255.255.255.0" #host to forward SSH to
+    ssh_rdr_port: 2222,2223
+    server1_ip: "192.168.33.10"
+    server2_ip: "192.168.33.11"
+    dhcp_range_start: 192.168.33.50
+    dhcp_range_end: 192.168.33.150
+    dhcp_lease: 12h
+    extra_pkgs:
+      - dnsmasq
+      - shfmt
+      - groff
+      - eza
+      - zsh
+      - vim
+      - emacs
+      - git
+      - gdb
+      - bat
+      - figlet
+      - filters
+      - cowsay
+      - lolcat
+      - fontforge
+      - doxygen
+      - gawk
+      - hexyl
+      - sipcalc
+      - direnv
+      - wireshark
+      - tcpdump
+      - ruby
+      - ruby33-gems
+      - pyenv
+      - atuin
+      - fastfetch
+      - sunwait
+      - diff-so-fancy
+      - btop
+      - autojump
+      - fzf
+      - cmake
+      - sudo
+      - curl
+      - suricata
+    target_user: student
+    target_user_home: "/home/student"
+    git_user_name: "Marcos Chavez Lopez"
+    git_user_email: "mchav2@pdx.edu"
+    
+  handlers:
+    - name: restart sshd
+      service:
+        name: sshd
+        state: restarted
+
+    - name: restart dnsmasq
+      service:
+        name: dnsmasq
+        state: restarted
+
+    - name: reload pf
+      command: pfctl -f /etc/pf.conf
+
+    - name: restart pf service
+      service:
+        name: pf
+        state: restarted
+
+    - name: restart suricata
+      service:
+        name: suricata
+        state: restarted
+
+  tasks:
+    - name: Ensure required packages are installed
+      community.general.pkgng:
+        name: "{{ extra_pkgs }}"
+        state: present
+
+    - name: Ensure Ruby and gem are installed
+      community.general.pkgng:
+        name:
+          - ruby
+          - ruby33-gems
+        state: present
+
+    - name: Install rubygems
+      community.general.gem:
+        name: "{{ item }}"
+        state: present
+        user_install: false
+      loop:
+        - colorls
+        - mdless
+
+    - name: Enable IPv4 forwarding at boot
+      community.general.sysrc:
+        name: gateway_enable
+        value: YES
+
+    - name: Enable IPv4 forwarding now
+      ansible.posix.sysctl:
+        name: net.inet.ip.forwarding
+        value: '1'
+        sysctl_set: true
+        state: present
+        reload: true
+
+    - name: Configure LAN address persistently (rc.conf)
+      community.general.sysrc:
+        name: "ifconfig_{{ lan_if }}"
+        value: "inet {{ lan_ip }} netmask {{ lan_netmask }}"
+
+    - name: Bring up LAN interface immediately
+      command: ifconfig {{lan_if }} inet {{ lan_ip }} netmask {{lan_netmask }} up
+      register: ifcfg_up
+      changed_when: "'already' not in ifcfg_up.stderr | default('')"
+      failed_when: false
+
+    - name: Set LAN interface promiscuous
+      command: ifconfig {{ lan_if }} promisc
+      register: ifcfg_promisc
+      changed_when: false
+      failed_when: false
+      
+    - name: Enable dnsmasq at boot
+      community.general.sysrc:
+        name: dnsmasq_enable
+        value: YES
+
+    - name: Deploy dnsmasq.conf
+      template:
+        src: templates/dnsmasq.conf.j2
+        dest: /usr/local/etc/dnsmasq.conf
+        mode: '0644'
+      notify: restart dnsmasq
+
+    - name: Set SSH Port to {{ ssh_rdr_port }}
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?Port\s+'
+        line: "Port {{ ssh_rdr_port }}"
+        backrefs: false
+      notify: restart sshd
+
+    - name: Permit root login
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: '^#?PermitRootLogin\s+'
+        line: 'PermitRootLogin yes'
+      notify: restart sshd
+
+    - name: Render /etc/pf.conf
+      template:
+        src: templates/pf.conf.j2
+        dest: /etc/pf.conf
+        mode: '0644'
+      notify:
+        - restart pf service
+        - reload pf
+
+    - name: Enable PF + pflog at boot
+      community.general.sysrc:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+      loop:
+        - { name: pf_enable, value: YES }
+        - { name: pflog_enable, value: YES }
+
+    - name: Ensure PF service is started
+      service:
+        name: pf
+        state: started
+        enabled: true
+
+    - name: Ensure dnsmasq is started
+      service:
+        name: dnsmasq
+        state: started
+        enabled: true
+
+    - name: Enable Suricata at boot
+      community.general.sysrc:
+        name: suricata_enable
+        value: YES
+
+    - name: (FreeBSD) Ensure netmap is enabled for Suricata at boot
+      community.general.sysrc:
+        name: suricata_netmap
+        value: YES
+
+    - name: Ensure Suricata state directories exist
+      file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: wheel
+        mode: '0755'
+      loop:
+        - /var/lib/suricata
+        - /var/lib/suricata/rules
+
+    - name: Create Suricata custom rules file with SMBGhost drops
+      copy:
+        dest: /var/lib/suricata/rules/custom.rules
+        content: |
+          drop smb any any -> any any (msg: "ATTACK [PTsecurity] CoronaBlue/SMBGhost DOS/RCE Attempt (CVE-2020-0796)"; flow: established; stream_size: both, <, 1000; content: "|FC|SMB"; depth: 8; byte_test: 4, >, 0x800134, 8, relative, little; reference: url, www.mcafee.com/blogs/other-blogs/mcafee-labs/smbghost-analysis-of-cve-2020-0796; reference: cve, 2020-0796; reference: url, rules.ptsecurity.com; classtype: attempted-admin; sid: 10005777; rev: 6;)
+          drop smb any any -> any any (msg: "ATTACK [PTsecurity] CoronaBlue/SMBGhost DOS/RCE Attempt (CVE-2020-0796)"; flow: established; content: "|FC|SMB"; depth: 8; byte_test: 4, >, 0x800134, 0, relative, little; reference: url, www.mcafee.com/blogs/other-blogs/mcafee-labs/smbghost-analysis-of-cve-2020-0796; reference: cve, 2020-0796; reference: url, rules.ptsecurity.com; classtype: attempted-admin; sid: 10005778; rev: 5;)
+        mode: '0644'
+      notify: restart suricata
+
+    - name: Insert netmap block (preserve two-space indent)
+      blockinfile:
+        path: /usr/local/etc/suricata/suricata.yaml
+        insertafter: '^netmap:\s*$'
+        marker: "# {mark} ANSIBLE MANAGED NETMAP"
+        block: "{{
+          ' - interface: ' ~ wan_if ~ '\n' ~
+          '   copy-mode: ips\n' ~
+          '   copy-iface: ' ~ wan_if ~ '^\n' ~
+          ' - interface: ' ~ wan_if ~ '^\n' ~
+          '   copy-mode: ips\n' ~
+          '   copy-iface: ' ~ wan_if ~ '\n'
+        }}"
+
+    - name: Ensure custom.rules is included after suricata.rules
+      lineinfile:
+        path: /usr/local/etc/suricata/suricata.yaml
+        insertafter: '^\s*-\s*suricata\.rules\s*$'
+        line: '  - custom.rules'
+      notify: restart suricata
+
+    - name: Update Suricata sources
+      command: "/usr/local/bin/suricata-update"
+      changed_when: false
+
+    - name: Enable ET Open ruleset
+      command: "/usr/local/bin/suricata-update enable-source et/open"
+      register: et_open
+      changed_when: "'already enabled' not in et_open.stdout"
+      failed_when: false
+
+    - name: Enable PT rules open ruleset
+      command: "/usr/local/bin/suricata-update enable-source ptrules/open"
+      register: pt_open
+      changed_when: "'already enabled' not in pt_open.stdout"
+      failed_when: false
+
+    - name: Run suricata-update to fetch rules
+      command: "/usr/local/bin/suricata-update"
+      notify: restart suricata
+
+    - name: Recreate /root/ethers.txt (WAN/LAN MAC summary)
+      shell: |
+        set -euo pipefail
+        {
+          hostname | tr -d '\n'
+          printf ","
+          ifconfig {{ wan_if }} | awk '/ether/ {print "{{ wan_if }} ← "$2}' | tr -d '\n'
+          printf ","
+          ifconfig {{ lan_if }} | awk '/ether/ {print "{{ lan_if }} → "$2}'
+        } > /root/ethers.txt
+      args:
+        executable: /bin/sh
+
+# ===== user bootstrap (zsh, antigen, TPM, oh-my-zsh, git config, pyenv, pip) =====
+    - name: Ensure target user's shell is zsh
+      user:
+        name: "{{ target_user }}"
+        shell: /usr/local/bin/zsh
+
+    - name: Ensure clones directory exists
+      file:
+        path: "{{ target_user_home }}/clones"
+        state: directory
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: '0755'
+
+    - name: Download antigen
+      get_url:
+        url: https://git.io/antigen
+        dest: "{{ target_user_home }}/antigen.zsh"
+        mode: '0644'
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+
+    - name: Install tmux plugin manager
+      git:
+        repo: https://github.com/tmux-plugins/tpm
+        dest: "{{ target_user_home }}/.tmux/plugins/tpm"
+        version: master
+      become_user: "{{ target_user }}"
+
+    - name: Install oh-my-zsh
+      git:
+        repo: https://github.com/ohmyzsh/ohmyzsh.git
+        dest: "{{ target_user_home }}/.oh-my-zsh"
+        version: master
+      become_user: "{{ target_user }}"
+
+    - name: Clone astral
+      git:
+        repo: https://github.com/sffjunkie/astral.git
+        dest: "{{ target_user_home }}/clones/astral"
+        version: master
+      become_user: "{{ target_user }}"
+
+    - name: Unpack PSU FreeBSD setup bundle if ~/.zshrc.local missing
+      shell: |
+        test -e "{{ target_user_home }}/.zshrc.local" || \
+        (curl -fsSL http://web.cecs.pdx.edu/~dmcgrath/setup_freebsd.tar.bz2 | tar xjvf - -C "{{ target_user_home }}")
+      args:
+        executable: /bin/sh
+      become_user: "{{ target_user }}"
+
+    - name: Configure global git user.name
+      community.general.git_config:
+        name: user.name
+        scope: global
+        value: "{{ git_user_name }}"
+        state: present
+        repo: ""
+      become_user: "{{ target_user }}"
+
+    - name: Configure global git user.email
+      community.general.git_config:
+        name: user.email
+        scope: global
+        value: "{{ git_user_email }}"
+        state: present
+        repo: ""
+      become_user: "{{ target_user }}"
+
+    - name: Configure diff-so-fancy and color settings
+      community.general.git_config:
+        scope: global
+        repo: ""
+        state: present
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+      loop:
+        - { name: core.pager, value: 'diff-so-fancy | less --tabs=4 -RFX' }
+        - { name: interactive.diffFilter, value: 'diff-so-fancy --patch' }
+        - { name: color.ui, value: 'true' }
+        - { name: color.diff-highlight.oldNormal, value: 'red bold' }
+        - { name: color.diff-highlight.oldHighlight, value: 'red bold 52' }
+        - { name: color.diff-highlight.newNormal, value: 'green bold' }
+        - { name: color.diff-highlight.newHighlight, value: 'green bold 22' }
+        - { name: color.diff.meta, value: '11' }
+        - { name: color.diff.frag, value: 'magenta bold' }
+        - { name: color.diff.func, value: '146 bold' }
+        - { name: color.diff.commit, value: 'yellow bold' }
+        - { name: color.diff.old, value: 'red bold' }
+        - { name: color.diff.new, value: 'green bold' }
+        - { name: color.diff.whitespace, value: 'red reverse' }
+      become_user: "{{ target_user }}"
+
+    - name: Ensure Python libs are installed via pkg
+      community.general.pkgng:
+        name:
+          - py311-requests
+          - py311-python-dateutil
+        state: present
+
+    # Wazuh Installation ###########################################
+
+    - name: Install Wazuh agent (FreeBSD)
+      community.general.pkgng:
+        name: wazuh-agent
+        state: present
+
+    - name: Configure Wazuh manager IP
+      lineinfile:
+        path: /usr/local/etc/ossec.conf
+        regexp: '<address>.*</address>'
+        line: '    <address>{{ wazuh_manager_ip }}</address>'
+      notify: restart wazuh-agent
+
+    - name: Enable and start wazuh-agent
+      community.general.sysrc:
+        name: wazuh_agent_enable
+        value: YES
+
+    - name: Ensure wazuh-agent service is running
+      service:
+        name: wazuh-agent
+        state: started
+
+    #handler
+    - name: restart wazuh-agent
+      service:
+        name: wazuh-agent
+        state: restarted

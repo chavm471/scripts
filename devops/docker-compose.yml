@@ -1,0 +1,60 @@
+services: 
+  pihole: 
+    container_name: pihole
+    image: pihole/pihole:latest
+    #networking
+    ports:
+    #DNS ports
+      - "53:53/tcp"
+      - "53:53/udp"
+    #Default HTTP Port
+      - "80:80/tcp"
+        #Default HTTPs Port. FTL will generate a self-signed 
+        #certificate
+      - "443:443/tcp"
+    environment:
+      #Set the appropiate timexone for you location
+      TZ: 'NorthAmerica/Pacific'
+
+      #Set a password to access the web interface.Not setting one will
+      #result in a random password being assigned
+      FTLCONF_webserver_api_password: 'student'
+
+      #If using Docker's default `bridge` network setting the dns 
+      #listening
+      #mode should be set to'all'
+      FTLCONF_dns_listeningMode: 'all'
+    #Volumes store your data between container upgrades
+    #Similar to VM mapped drive
+    volumes:
+      #For persisting Pi-hole's databases and common configuration file
+      - './etc-pihole:/etc/pihole'
+
+    #uncomment below if you have a custom dnsmasq config files that
+    #you want to persist. Not needed for most starting fresh with \
+    #Pi-hole v6. If you're upgrading from v5 and have used this \
+    #directory before, you should keep it enabled for the first v6 \
+    #container start to allow for a complete migration.
+    # - './etc-dnsmasq.d:/etc/dnsmasq.d'
+    cap_add:
+      #See https://github.com/pi-hole/docker-pi-hole#note-on-capabilities
+      #Required if you are using Pi-hole as your DHCP server,else not needed
+      #Required if you are using Pi-hole as DHCP server, else not needed
+      - NET_ADMIN
+      #Required if you are using Pi-hole as NTP client to be able to set
+      #the host's system time
+      - SYS_TIME
+      #Optional, if Pi-hole should get some more processing time
+      - SYS_NICE
+    restart: unless-stopped
+  
+  samba:
+    container_name: samba
+    build:
+      context: ./samba
+      dockerfile: Dockerfile
+    ports:
+      - "445:445"
+    volumes:
+      - /home/student/sambashare:/shared
+    restart: unless-stopped
